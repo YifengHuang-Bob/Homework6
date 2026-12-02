@@ -6,3 +6,218 @@ editor: visual
 ---
 
 This is the link to the repo: https://github.com/YifengHuang-Bob/Homework6
+
+
+# Problem 1: Rcpp - Sample Skewness
+
+## (a) C++ Implementation of Sample Skewness
+
+```{r}
+library(Rcpp)
+
+sourceCpp(code = "
+#include <Rcpp.h>
+#include <cmath>
+using namespace Rcpp;
+
+//' Calculate sample skewness using C++
+//'
+//' @param x A numeric vector of at least two finite observations
+//'   with nonzero variance.
+//' @return The sample skewness as a numeric scalar.
+// [[Rcpp::export]]
+double C_skewness(NumericVector x) {
+  int n = x.length();
+  double sum = 0.0;
+
+  for (int i = 0; i < n; ++i) {
+    sum += x[i];
+  }
+
+  double mean = sum / n;
+  double m2 = 0.0;
+  double m3 = 0.0;
+
+  for (int i = 0; i < n; ++i) {
+    double d = x[i] - mean;
+    m2 += d * d;
+    m3 += d * d * d;
+  }
+
+  m2 /= n;
+  m3 /= n;
+
+  return m3 / std::pow(m2, 1.5);
+}
+")
+```
+
+The function first computes the sample mean using a C++ loop.
+A second loop computes the second and third central moments,
+
+$$
+m_2 = \frac{1}{n}\sum_{i=1}^{n}(x_i-\bar{x})^2,
+\qquad
+m_3 = \frac{1}{n}\sum_{i=1}^{n}(x_i-\bar{x})^3.
+$$
+
+The sample skewness is then calculated as
+
+$$
+g_1 = \frac{m_3}{m_2^{3/2}}.
+$$
+
+All calculations are performed in C++. The function requires two
+passes through the input vector, resulting in $O(n)$ time complexity
+and $O(1)$ auxiliary space complexity.
+
+\
+
+## (b) Base R Implementation of Sample Skewness
+
+```{r}
+#' Calculate sample skewness using base R
+#'
+#' @param x A numeric vector of at least two finite observations
+#'   with nonzero variance.
+#' @return The sample skewness as a numeric scalar.
+R_skewness <- function(x) {
+  d <- x - mean(x)
+  m2 <- mean(d^2)
+  m3 <- mean(d^3)
+
+  return(m3 / m2^(3/2))
+}
+```
+
+The function uses vectorized operations in base R to center the
+input vector and compute the second and third central moments.
+The sample skewness is then calculated as $g_1 = m_3/m_2^{3/2}$,
+using the same definition as in part (a).
+
+The function has $O(n)$ time complexity and $O(n)$ auxiliary
+space complexity because it creates intermediate vectors.
+
+\
+
+## (c) Verification of Numerical Agreement
+
+```{r}
+set.seed(506)
+x <- rnorm(1000)
+
+c_skewness <- C_skewness(x)
+r_skewness <- R_skewness(x)
+
+c(C_skewness = c_skewness, R_skewness = r_skewness)
+
+all.equal(c_skewness, r_skewness)
+```
+Both `C_skewness()` and `R_skewness()` return a sample skewness of approximately 0.02994696. The `all.equal()` function returns `TRUE`, confirming that the two implementations produce numerically equivalent results within the default tolerance.
+
+The estimated skewness is close to zero, which is consistent with the symmetry of the standard normal distribution. The small deviation from zero is due to sampling variability.
+
+\
+
+## (d) Computational Performance Benchmarking
+
+The computational performance of the two functions is compared
+using `microbenchmark()` for vectors of lengths $10^3$, $10^5$,
+and $10^6$. Each function is evaluated 100 times at each vector
+length using the same input vector.
+
+The median execution time is used to reduce the influence of
+occasional timing outliers. The speedup factor is defined as
+
+$$
+\text{Speedup} =
+\frac{T_{\mathrm{R}}}{T_{\mathrm{C++}}},
+$$
+
+where $T_{\mathrm{R}}$ and $T_{\mathrm{C++}}$ are the median
+execution times of the base R and C++ implementations,
+respectively.
+
+```{r}
+library(microbenchmark)
+
+set.seed(506)
+
+sizes <- c(10^3, 10^5, 10^6)
+
+benchmark_results <- data.frame(
+  n = sizes,
+  C_median = numeric(length(sizes)),
+  R_median = numeric(length(sizes))
+)
+
+for (i in seq_along(sizes)) {
+  x_bench <- rnorm(sizes[i])
+
+  bm <- microbenchmark(
+    Cpp = C_skewness(x_bench),
+    R = R_skewness(x_bench),
+    times = 100
+  )
+
+  bm_summary <- summary(bm, unit = "us")
+
+  benchmark_results$C_median[i] <-
+    bm_summary$median[bm_summary$expr == "Cpp"]
+
+  benchmark_results$R_median[i] <-
+    bm_summary$median[bm_summary$expr == "R"]
+}
+
+benchmark_results$Speedup <-
+  benchmark_results$R_median / benchmark_results$C_median
+
+knitr::kable(
+  benchmark_results,
+  col.names = c(
+    "Vector Length",
+    "C++ Median (us)",
+    "R Median (us)",
+    "Speedup"
+  ),
+  digits = 3,
+  caption = "Computational performance of C++ and base R implementations."
+)
+```
+
+Both functions are evaluated using identical input vectors at
+each vector length. Data generation and C++ compilation are
+excluded from the measured execution times to ensure a fair
+comparison.
+
+\
+
+## (e) Discussion of Computational Performance
+
+The benchmark results show that Rcpp substantially improves
+computational performance in this example. The C++ implementation
+achieves speedup factors of approximately
+`r sprintf("%.2f", benchmark_results$Speedup[1])`,
+`r sprintf("%.2f", benchmark_results$Speedup[2])`, and
+`r sprintf("%.2f", benchmark_results$Speedup[3])`
+for vector lengths of $10^3$, $10^5$, and $10^6$, respectively.
+
+The relative speedup varies with vector length, indicating that
+the computational advantage of Rcpp is not constant across
+different input sizes.
+
+Although both implementations have $O(n)$ time complexity,
+the C++ implementation uses compiled loops and avoids allocating
+intermediate vectors, which likely contributes to its lower
+execution time.
+
+
+
+
+
+
+
+
+
+
+
