@@ -1,0 +1,8 @@
+---
+title: "hw6"
+author: "Yifeng Huang"
+format: typst
+editor: visual
+---
+
+This is the link to the repo: https://github.com/YifengHuang-Bob/Homework6
