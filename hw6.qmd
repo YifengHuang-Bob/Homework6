@@ -212,6 +212,633 @@ intermediate vectors, which likely contributes to its lower
 execution time.
 
 
+```{=typst}
+#v(2.5cm)
+```
+
+
+# Problem 2 - Expanding on `waldCI`
+
+## (a) Defining the `bootstrapWaldCI` Class
+
+```{r}
+source("waldCI.R")
+```
+
+The `bootstrapWaldCI` class extends the `waldCI` class defined
+in Homework 5. It inherits the five existing slots and adds
+four slots to store the original data, the statistic function,
+the number of bootstrap replications, and the computation method.
+
+```{r}
+setClass(
+  "bootstrapWaldCI",
+  contains = "waldCI",
+  slots = c(
+    data = "data.frame",
+    fun = "function",
+    reps = "numeric",
+    compute = "character"
+  )
+)
+```
+
+```{r}
+#' Validate a bootstrap Wald confidence interval
+#'
+#' @param object A bootstrapWaldCI object.
+#' @return TRUE if valid, otherwise an error message.
+setValidity("bootstrapWaldCI", function(object) {
+  if (nrow(object@data) < 1) {
+    return("Data must contain at least one observation.")
+  }
+
+  if (length(object@reps) != 1 ||
+      !is.finite(object@reps) ||
+      object@reps < 2 ||
+      object@reps != floor(object@reps)) {
+    return("Reps must be an integer greater than or equal to 2.")
+  }
+
+  if (length(object@compute) != 1 ||
+      !object@compute %in% c("serial", "parallel")) {
+    return("Compute must be either 'serial' or 'parallel'.")
+  }
+
+  return(TRUE)
+})
+```
+
+The validity method checks the additional bootstrap settings,
+while the validity method inherited from `waldCI` checks the
+confidence interval parameters and their mathematical consistency.
+
+### Bootstrap Computation
+
+Each bootstrap replication is obtained by sampling the rows
+of the original data with replacement, using the same sample
+size as the original data. The statistic function is then
+evaluated on the resampled data.
+
+```{r}
+#' Perform one bootstrap replication
+#'
+#' @param i The bootstrap replication index.
+#' @param data A data frame containing the original observations.
+#' @param statistic A function that returns a numeric scalar.
+#' @return The bootstrap estimate as a numeric scalar.
+bootstrap_once <- function(i, data, statistic) {
+  n <- nrow(data)
+  index <- sample.int(n, size = n, replace = TRUE)
+
+  boot_data <- data[index, , drop = FALSE]
+  estimate <- statistic(boot_data)
+
+  if (!is.numeric(estimate) ||
+      length(estimate) != 1 ||
+      !is.finite(estimate)) {
+    stop("The statistic must return a finite numeric scalar.")
+  }
+
+  return(as.numeric(estimate))
+}
+```
+
+```{r}
+#' Generate bootstrap estimates
+#'
+#' @param data A data frame containing the original observations.
+#' @param fun A function that returns a numeric scalar.
+#' @param reps The number of bootstrap replications.
+#' @param compute The computation method, either serial or parallel.
+#' @return A numeric vector of bootstrap estimates.
+run_bootstrap <- function(data, fun, reps, compute) {
+  if (compute == "serial") {
+    estimates <- vapply(
+      seq_len(reps),
+      bootstrap_once,
+      numeric(1),
+      data = data,
+      statistic = fun
+    )
+  } else if (compute == "parallel") {
+    workers <- min(4L, reps)
+
+    cl <- parallel::makeCluster(workers, type = "PSOCK")
+    on.exit(parallel::stopCluster(cl), add = TRUE)
+
+    parallel::clusterSetRNGStream(
+      cl,
+      iseed = sample.int(.Machine$integer.max, 1)
+    )
+
+    estimates <- parallel::parLapply(
+      cl,
+      seq_len(reps),
+      bootstrap_once,
+      data = data,
+      statistic = fun
+    )
+
+    estimates <- unlist(estimates, use.names = FALSE)
+  } else {
+    stop("Compute must be either 'serial' or 'parallel'.")
+  }
+
+  return(estimates)
+}
+```
+
+The serial method evaluates the bootstrap replications
+sequentially using `vapply()`. The parallel method distributes
+the replications across up to four socket-based workers using
+the `parallel` package.
+
+Both methods use the same bootstrap procedure. Independent
+random number streams are initialized for the parallel workers,
+and the cluster is stopped when the function exits.
+
+### Constructor
+
+The point estimate is calculated by applying the statistic
+function to the original data. The bootstrap standard error
+is estimated using the sample standard deviation of the
+bootstrap estimates.
+
+Let $\hat{\theta}=T(X)$ denote the original point estimate
+and let $\hat{\theta}^{*(1)},\ldots,\hat{\theta}^{*(B)}$
+denote the bootstrap estimates. The bootstrap standard error is
+
+$$
+\widehat{\operatorname{SE}}_{\mathrm{boot}}
+=
+\sqrt{
+\frac{1}{B-1}
+\sum_{b=1}^{B}
+\left(\hat{\theta}^{*(b)}-\bar{\theta}^{*}\right)^2
+}.
+$$
+
+The bootstrap Wald confidence interval is then constructed as
+
+$$
+\hat{\theta}\pm
+z_{1-\alpha/2}\widehat{\operatorname{SE}}_{\mathrm{boot}},
+$$
+
+where $1-\alpha$ is the confidence level.
+
+```{r}
+#' Construct a bootstrap Wald confidence interval
+#'
+#' @param fun A function that returns a finite numeric scalar.
+#' @param data A data frame containing the original observations.
+#' @param reps The number of bootstrap replications.
+#' @param level The confidence level, defaulting to 0.95.
+#' @param compute The computation method, either serial or parallel.
+#' @return A validated bootstrapWaldCI object.
+makeBootstrapCI <- function(fun, data, reps,
+                            level = 0.95,
+                            compute = "serial") {
+  if (!is.function(fun)) {
+    stop("Fun must be a function.")
+  }
+
+  if (!is.data.frame(data) || nrow(data) < 1) {
+    stop("Data must be a nonempty data frame.")
+  }
+
+  if (!is.numeric(reps) || length(reps) != 1 ||
+      !is.finite(reps) || reps < 2 ||
+      reps != floor(reps)) {
+    stop("Reps must be an integer greater than or equal to 2.")
+  }
+
+  if (!is.numeric(level) || length(level) != 1 ||
+      !is.finite(level) || level <= 0 || level >= 1) {
+    stop("Confidence level must be between 0 and 1.")
+  }
+
+  if (!is.character(compute) || length(compute) != 1 ||
+      !compute %in% c("serial", "parallel")) {
+    stop("Compute must be either 'serial' or 'parallel'.")
+  }
+
+  data <- as.data.frame(data)
+  estimate <- fun(data)
+
+  if (!is.numeric(estimate) || length(estimate) != 1 ||
+      !is.finite(estimate)) {
+    stop("The statistic must return a finite numeric scalar.")
+  }
+
+  boot_estimates <- run_bootstrap(data, fun, reps, compute)
+  boot_se <- sd(boot_estimates)
+
+  ci <- makeWaldCI(
+    level = level,
+    mean = estimate,
+    sterr = boot_se
+  )
+
+  object <- new(
+    "bootstrapWaldCI",
+    estimate = ci@estimate,
+    sterr = ci@sterr,
+    level = ci@level,
+    lower = ci@lower,
+    upper = ci@upper,
+    data = data,
+    fun = fun,
+    reps = as.numeric(reps),
+    compute = compute
+  )
+
+  validObject(object)
+
+  return(object)
+}
+```
+
+The constructor validates the input arguments before performing
+the bootstrap computation. It reuses `makeWaldCI()` from
+Homework 5 to calculate the confidence bounds, avoiding
+duplication of the existing Wald confidence interval logic.
+
+The original data, statistic function, number of replications,
+and computation method are stored in the resulting object
+so that a new bootstrap can be performed without supplying
+these arguments again.
+
+### Rebootstrap
+
+```{r}
+#' Perform a new bootstrap using an existing confidence interval object
+#'
+#' @param object A bootstrapWaldCI object.
+#' @return A new validated bootstrapWaldCI object.
+rebootstrap <- function(object) {
+  if (!is(object, "bootstrapWaldCI")) {
+    stop("Object must be a bootstrapWaldCI object.")
+  }
+
+  validObject(object)
+
+  return(makeBootstrapCI(
+    fun = object@fun,
+    data = object@data,
+    reps = object@reps,
+    level = object@level,
+    compute = object@compute
+  ))
+}
+```
+
+The `rebootstrap()` function performs a new bootstrap using
+the original data, statistic function, number of replications,
+confidence level, and computation method stored in the existing
+object.
+
+By reusing `makeBootstrapCI()`, the function avoids duplicating
+the bootstrap computation and confidence interval construction.
+For a deterministic statistic function, the point estimate
+remains unchanged, while the bootstrap standard error and
+confidence bounds may vary due to Monte Carlo variability.
+The original object is not modified.
+
+### Inheritance Compatibility
+
+Most methods defined for `waldCI` can be inherited directly
+by `bootstrapWaldCI`. However, the inherited confidence level
+setter constructs a new `waldCI` object, which would discard
+the additional bootstrap information.
+
+Changing the confidence level does not require a new bootstrap,
+since the original point estimate and bootstrap standard error
+remain unchanged. Therefore, the confidence level setter is
+overridden to preserve the subclass and its bootstrap settings.
+
+```{r}
+#' Update the confidence level of a bootstrap Wald interval
+#'
+#' @param object A bootstrapWaldCI object.
+#' @param value The new confidence level.
+#' @return An updated and validated bootstrapWaldCI object.
+setMethod("level<-", "bootstrapWaldCI", function(object, value) {
+  ci <- makeWaldCI(
+    level = value,
+    mean = object@estimate,
+    sterr = object@sterr
+  )
+
+  object@level <- ci@level
+  object@lower <- ci@lower
+  object@upper <- ci@upper
+
+  validObject(object)
+
+  return(object)
+})
+```
+
+The remaining setters are inherited from `waldCI`. Direct
+modification of the point estimate, standard error, or
+confidence bounds returns an ordinary `waldCI` object,
+since the modified quantities are no longer guaranteed
+to represent the original bootstrap results.
+
+Similarly, the inherited `transformCI()` method returns
+an ordinary `waldCI` object representing the transformed
+confidence interval.
+
+\
+
+## (b) Bootstrap Confidence Intervals for the Diamonds Data
+
+The `diamonds` data set contains 53,940 observations.
+We construct a 95% bootstrap Wald confidence interval
+for the mean of `y` using 1,000 bootstrap replications.
+
+### Serial Computing
+
+```{r}
+set.seed(506)
+
+time_ci1_serial <- system.time({
+  ci1 <- makeBootstrapCI(
+    function(x) mean(x$y),
+    ggplot2::diamonds,
+    reps = 1000
+  )
+})
+
+ci1
+
+time_reboot_ci1_serial <- system.time({
+  ci1_reboot <- rebootstrap(ci1)
+})
+
+ci1_reboot
+```
+
+### Parallel Computing
+
+```{r}
+set.seed(506)
+
+time_ci1_parallel <- system.time({
+  ci1_parallel <- makeBootstrapCI(
+    function(x) mean(x$y),
+    ggplot2::diamonds,
+    reps = 1000,
+    compute = "parallel"
+  )
+})
+
+ci1_parallel
+
+time_reboot_ci1_parallel <- system.time({
+  ci1_parallel_reboot <- rebootstrap(ci1_parallel)
+})
+
+ci1_parallel_reboot
+```
+
+### Comparison of Computational Performance
+
+The computational performance of the two methods is
+compared using elapsed execution time. Both methods
+use the same data, statistic function, confidence level,
+and number of bootstrap replications.
+
+```{r}
+ci1_timing <- data.frame(
+  Method = c("Serial", "Parallel"),
+  Constructor = c(
+    time_ci1_serial[["elapsed"]],
+    time_ci1_parallel[["elapsed"]]
+  ),
+  Rebootstrap = c(
+    time_reboot_ci1_serial[["elapsed"]],
+    time_reboot_ci1_parallel[["elapsed"]]
+  )
+)
+
+ci1_timing$Total <-
+  ci1_timing$Constructor + ci1_timing$Rebootstrap
+
+knitr::kable(
+  ci1_timing,
+  col.names = c(
+    "Method",
+    "Constructor (s)",
+    "Rebootstrap (s)",
+    "Total (s)"
+  ),
+  digits = 3,
+  caption = "Computational performance for the diamonds data."
+)
+```
+
+```{r}
+ci1_speedup <-
+  ci1_timing$Total[1] / ci1_timing$Total[2]
+
+ci1_speedup
+```
+
+The elapsed execution time includes the overhead associated
+with creating and stopping the socket-based cluster and
+transferring data to the parallel workers.
+
+The serial and parallel methods produce identical point
+estimates and very similar bootstrap standard errors and
+confidence intervals. Small differences in the bootstrap
+standard errors and confidence bounds are due to Monte Carlo
+variability.
+
+The total elapsed execution times for the serial and parallel
+methods are `r sprintf("%.2f", ci1_timing$Total[1])` seconds
+and `r sprintf("%.2f", ci1_timing$Total[2])` seconds,
+respectively. The ratio of serial to parallel execution time
+is approximately `r sprintf("%.2f", ci1_speedup)`.
+
+Despite the overhead associated with parallel computing,
+distributing the bootstrap replications across four workers
+can substantially reduce the execution time for a relatively
+large data set such as `diamonds`. The observed speedup is
+less than the ideal fourfold speedup because of communication
+overhead, cluster initialization, and the operations that
+are performed serially.
+
+\
+
+## (c) Bootstrap Confidence Intervals for a Regression Coefficient
+
+### Defining the Statistic Function
+
+The `mtcars` data set contains 32 observations.
+We consider the multiple linear regression model
+
+$$
+\text{mpg}_i =
+\beta_0 +
+\beta_1\text{cyl}_i +
+\beta_2\text{disp}_i +
+\beta_3\text{wt}_i +
+\epsilon_i.
+$$
+
+We construct a 95% bootstrap Wald confidence interval
+for the regression coefficient associated with `disp`,
+using 1,000 bootstrap replications.
+
+```{r}
+#' Extract the regression coefficient associated with disp
+#'
+#' @param data A data frame containing mpg, cyl, disp, and wt.
+#' @return The estimated regression coefficient of disp
+#'   as a numeric scalar.
+dispCoef <- function(data) {
+  fit <- lm(mpg ~ cyl + disp + wt, data = data)
+
+  return(coef(fit)[["disp"]])
+}
+
+dispCoef(mtcars)
+```
+
+The function fits the regression model using the supplied
+data rather than a fixed data set, allowing it to be applied
+to both the original data and each bootstrap sample.
+
+### Serial Computing
+
+```{r}
+set.seed(506)
+
+time_ci2_serial <- system.time({
+  ci2 <- makeBootstrapCI(
+    dispCoef,
+    mtcars,
+    reps = 1000
+  )
+})
+
+ci2
+
+time_reboot_ci2_serial <- system.time({
+  ci2_reboot <- rebootstrap(ci2)
+})
+
+ci2_reboot
+```
+
+### Parallel Computing
+
+```{r}
+set.seed(506)
+
+time_ci2_parallel <- system.time({
+  ci2_parallel <- makeBootstrapCI(
+    dispCoef,
+    mtcars,
+    reps = 1000,
+    compute = "parallel"
+  )
+})
+
+ci2_parallel
+
+time_reboot_ci2_parallel <- system.time({
+  ci2_parallel_reboot <- rebootstrap(ci2_parallel)
+})
+
+ci2_parallel_reboot
+```
+
+### Comparison of Computational Performance
+
+The computational performance of the two methods is
+compared using elapsed execution time. Both methods
+use the same data, regression model, confidence level,
+and number of bootstrap replications.
+
+```{r}
+ci2_timing <- data.frame(
+  Method = c("Serial", "Parallel"),
+  Constructor = c(
+    time_ci2_serial[["elapsed"]],
+    time_ci2_parallel[["elapsed"]]
+  ),
+  Rebootstrap = c(
+    time_reboot_ci2_serial[["elapsed"]],
+    time_reboot_ci2_parallel[["elapsed"]]
+  )
+)
+
+ci2_timing$Total <-
+  ci2_timing$Constructor + ci2_timing$Rebootstrap
+
+knitr::kable(
+  ci2_timing,
+  col.names = c(
+    "Method",
+    "Constructor (s)",
+    "Rebootstrap (s)",
+    "Total (s)"
+  ),
+  digits = 3,
+  caption = "Computational performance for the mtcars data."
+)
+```
+
+```{r}
+ci2_speedup <-
+  ci2_timing$Total[1] / ci2_timing$Total[2]
+
+ci2_speedup
+```
+
+The elapsed execution time includes the overhead associated
+with creating and stopping the socket-based cluster and
+transferring data to the parallel workers.
+
+### Discussion
+
+All four bootstrap confidence intervals have the same
+point estimate, while their bootstrap standard errors
+and confidence bounds are similar. The small differences
+can be attributed to Monte Carlo variability.
+
+All four confidence intervals contain zero, suggesting
+that the regression coefficient associated with `disp`
+is not statistically significant at the 5% significance level.
+
+The serial and parallel methods require total execution
+times of `r sprintf("%.2f", ci2_timing$Total[1])` and
+`r sprintf("%.2f", ci2_timing$Total[2])` seconds,
+respectively. The resulting parallel speedup is
+approximately `r sprintf("%.2f", ci2_speedup)`.
+
+Unlike the `diamonds` data set in part (b), the `mtcars`
+data set contains only 32 observations. Although each
+bootstrap replication requires fitting a linear regression
+model, the overall computational workload is relatively
+small. The overhead of creating and stopping the parallel
+workers and transferring data can therefore outweigh
+the computational savings from parallelization.
+
+These results illustrate that parallel computing does
+not necessarily improve computational performance.
+Its effectiveness depends on the computational workload
+and the overhead associated with parallelization.
+
+
+
+
+
+
 
 
 
