@@ -825,17 +825,1104 @@ Unlike the `diamonds` data set in part (b), the `mtcars`
 data set contains only 32 observations. Although each
 bootstrap replication requires fitting a linear regression
 model, the overall computational workload is relatively
-small. The overhead of creating and stopping the parallel
-workers and transferring data can therefore outweigh
-the computational savings from parallelization.
+small.
 
-These results illustrate that parallel computing does
-not necessarily improve computational performance.
-Its effectiveness depends on the computational workload
-and the overhead associated with parallelization.
+For relatively small computational workloads, the overhead
+associated with worker initialization, data transfer,
+and cluster termination may account for a larger proportion
+of the total execution time.
+
+The observed speedups for the two data sets should therefore
+be interpreted in light of their different computational
+workloads. The effectiveness of parallel computing depends
+on both the computational workload and the overhead
+associated with parallelization.
 
 
+```{=typst}
+#v(2.5cm)
+```
 
+
+# Problem 3 - Large data
+
+## (a) Country-Specific Mixed Effects Logistic Regression
+
+### Data Generation and Inspection
+
+The artificial data are generated using the provided
+`ps06q3.R` script. The resulting data set contains
+3,000,000 observations representing online course participants.
+
+```{r}
+source("ps06q3.R")
+
+dim(df)
+```
+
+```{r}
+str(df)
+
+table(df$country)
+table(df$device_type)
+table(df$completed_course)
+```
+
+```{r}
+model_variables <- c(
+  "country",
+  "device_type",
+  "prior_gpa",
+  "forum_posts",
+  "quiz_attempts",
+  "completed_course"
+)
+
+colSums(is.na(df[model_variables]))
+```
+The data set contains 3,000,000 observations and 15 variables. There are six country categories and four device types. The response variable, `completed_course`, is binary.
+
+There are no missing values in the six variables required for the model. Therefore, all observations can be retained for the subsequent analysis.
+
+The sample sizes vary considerably across countries, suggesting that the computational workloads of the country-specific models may differ substantially. This is particularly relevant when considering parallel computing in part (b).
+
+### Splitting the Data by Country
+
+Since a separate model is fitted for each country, the data
+are split into six country-specific data frames. Only the
+variables required for model fitting are retained to reduce
+memory usage and unnecessary data transfer during parallel
+computation.
+
+```{r}
+country_data <- split(
+  df[setdiff(model_variables, "country")],
+  df$country
+)
+
+names(country_data)
+
+country_sizes <- vapply(
+  country_data,
+  nrow,
+  integer(1)
+)
+
+country_sizes
+
+sum(country_sizes)
+```
+
+```{r}
+table(df$country, df$device_type)
+
+table(df$country, df$completed_course)
+```
+All 3,000,000 observations are retained after splitting the
+data. Each country contains observations from all four
+device types and both categories of the binary response
+variable, supporting the subsequent country-specific
+mixed effects logistic regression analysis.
+
+### Standardizing Predictors within Each Country
+
+The three numerical predictors are standardized separately
+within each country using their country-specific sample
+means and standard deviations.
+
+For observation $i$, country $c$, and predictor $j$,
+the standardized value is defined as
+
+$$
+z_{icj}=\frac{x_{icj}-\bar{x}_{cj}}{s_{cj}},
+$$
+
+where $\bar{x}_{cj}$ and $s_{cj}$ are the sample mean and
+sample standard deviation of predictor $j$ within country
+$c$, respectively.
+
+The response variable and the categorical random effect
+variable are left unchanged.
+
+```{r}
+predictors <- c(
+  "prior_gpa",
+  "forum_posts",
+  "quiz_attempts"
+)
+
+#' Standardize numerical predictors within a country
+#'
+#' @param data A country-specific data frame.
+#' @param predictors A character vector of predictor names.
+#' @return A data frame with standardized predictors.
+standardize_country <- function(data, predictors) {
+  data[predictors] <- lapply(
+    data[predictors],
+    function(x) as.numeric(scale(x))
+  )
+
+  return(data)
+}
+
+country_data_std <- lapply(
+  country_data,
+  standardize_country,
+  predictors = predictors
+)
+```
+
+```{r}
+standardized_means <- sapply(
+  country_data_std,
+  function(data) colMeans(data[predictors])
+)
+
+standardized_sds <- sapply(
+  country_data_std,
+  function(data) vapply(data[predictors], sd, numeric(1))
+)
+
+round(standardized_means, 6)
+
+round(standardized_sds, 6)
+```
+The standardized predictors have sample means approximately
+equal to zero and sample standard deviations approximately
+equal to one within each country.
+
+The number of observations, the response variable, and the
+device type variable remain unchanged. Therefore, all
+3,000,000 observations are retained for subsequent model
+fitting.
+
+### Mixed Effects Logistic Regression Model
+
+A separate mixed effects logistic regression model is fitted
+for each country category. The response variable is
+`completed_course`, and the three standardized numerical
+predictors are included as fixed effects. A random intercept
+is included for `device_type`.
+
+For observation $i$ in country category $c$, let $Y_{ic}$
+denote the binary course completion outcome. The model is
+
+$$
+Y_{ic}\mid b_{c,d(i)}
+\sim \operatorname{Bernoulli}(p_{ic}),
+$$
+
+where
+
+$$
+\log\left(\frac{p_{ic}}{1-p_{ic}}\right)
+=
+\beta_{0c}
++\beta_{1c}z_{ic1}
++\beta_{2c}z_{ic2}
++\beta_{3c}z_{ic3}
++b_{c,d(i)},
+$$
+
+and
+
+$$
+b_{cd}\overset{\mathrm{iid}}{\sim}N(0,\sigma_c^2).
+$$
+
+Here, $z_{ic1}$, $z_{ic2}$, and $z_{ic3}$ denote the
+standardized values of `prior_gpa`, `forum_posts`, and
+`quiz_attempts`, respectively. The term $b_{c,d(i)}$
+represents the random intercept associated with the
+device type of observation $i$.
+
+The coefficient $\beta_{2c}$ represents the change in
+the conditional log-odds of course completion associated
+with a one-standard-deviation increase in the number of
+forum posts within country category $c$, holding the
+other predictors and the random intercept constant.
+
+```{r}
+#' Fit a country-specific mixed effects logistic regression model
+#'
+#' @param data A country-specific data frame with standardized predictors.
+#' @return A fitted generalized linear mixed effects model.
+fit_country_model <- function(data) {
+  model <- lme4::glmer(
+    completed_course ~ prior_gpa + forum_posts +
+      quiz_attempts + (1 | device_type),
+    data = data,
+    family = binomial(link = "logit"),
+    nAGQ = 1
+  )
+
+  return(model)
+}
+```
+
+### Sequential Model Fitting
+
+The six country-specific mixed effects logistic regression
+models are fitted sequentially using the standardized data.
+
+The running time of each model is recorded using
+`system.time()`. The total elapsed execution time for
+fitting all six models and extracting their fixed effects
+coefficients is also recorded to provide a baseline for
+the parallel computation in part (b).
+
+```{r}
+country_names <- names(country_data_std)
+
+serial_models <- setNames(
+  vector("list", length(country_names)),
+  country_names
+)
+
+serial_times <- setNames(
+  numeric(length(country_names)),
+  country_names
+)
+
+serial_total_time <- system.time({
+  for (country in country_names) {
+    model_time <- system.time({
+      serial_models[[country]] <-
+        fit_country_model(country_data_std[[country]])
+    })
+
+    serial_times[country] <- model_time[["elapsed"]]
+  }
+
+  serial_coefficients <- t(vapply(
+    serial_models,
+    lme4::fixef,
+    numeric(4)
+  ))
+})
+```
+
+```{r}
+serial_times
+
+serial_total_time
+
+serial_coefficients
+```
+
+### Extracting and Visualizing the Forum Posts Coefficients
+
+The estimated coefficients associated with `forum_posts`
+are extracted from the six fitted models. To illustrate
+both the estimated associations and their uncertainty,
+95% Wald confidence intervals are also constructed.
+
+For country category $c$, the confidence interval is
+
+$$
+\hat{\beta}_{2c}
+\pm
+z_{0.975}
+\widehat{\operatorname{SE}}(\hat{\beta}_{2c}),
+$$
+
+where the standard error is obtained from the estimated
+variance-covariance matrix of the fixed effects.
+
+```{r}
+forum_results <- data.frame(
+  Country = country_names,
+  Estimate = unname(
+    serial_coefficients[country_names, "forum_posts"]
+  ),
+  SE = vapply(
+    serial_models[country_names],
+    function(model) {
+      sqrt(vcov(model)["forum_posts", "forum_posts"])
+    },
+    numeric(1)
+  ),
+  row.names = NULL
+)
+
+forum_results$Lower <-
+  forum_results$Estimate - qnorm(0.975) * forum_results$SE
+
+forum_results$Upper <-
+  forum_results$Estimate + qnorm(0.975) * forum_results$SE
+
+knitr::kable(
+  forum_results,
+  col.names = c(
+    "Country",
+    "Estimate",
+    "Standard Error",
+    "Lower 95% CI",
+    "Upper 95% CI"
+  ),
+  digits = 6,
+  caption = "Estimated forum posts coefficients and 95% Wald confidence intervals."
+)
+```
+
+```{r}
+#| fig-width: 7.5
+#| fig-height: 4.5
+#| fig-align: center
+#| fig-cap: "Estimated coefficients of standardized forum posts with 95% Wald confidence intervals across country categories."
+
+ggplot2::ggplot(
+  forum_results,
+  ggplot2::aes(
+    x = reorder(Country, Estimate),
+    y = Estimate
+  )
+) +
+  ggplot2::geom_errorbar(
+    ggplot2::aes(ymin = Lower, ymax = Upper),
+    width = 0.15,
+    linewidth = 0.7,
+    color = "steelblue4"
+  ) +
+  ggplot2::geom_point(
+    size = 3,
+    color = "steelblue4"
+  ) +
+  ggplot2::coord_flip() +
+  ggplot2::labs(
+    x = "Country Category",
+    y = "Estimated Coefficient (Log-Odds)",
+    title = "Forum Posts and Course Completion"
+  ) +
+  ggplot2::theme_minimal(base_size = 12) +
+  ggplot2::theme(
+    panel.grid.minor = ggplot2::element_blank(),
+    plot.title = ggplot2::element_text(
+      hjust = 0.5,
+      face = "bold"
+    )
+  )
+```
+
+### Computational Performance of Sequential Model Fitting
+
+The elapsed execution time of each country-specific model
+is reported together with its corresponding sample size.
+The total elapsed execution time includes fitting all six
+models sequentially and extracting their fixed effects
+coefficients.
+
+```{r}
+serial_timing <- data.frame(
+  Country = country_names,
+  Sample_Size = unname(country_sizes[country_names]),
+  Elapsed_Time = unname(serial_times[country_names])
+)
+
+knitr::kable(
+  serial_timing,
+  col.names = c(
+    "Country",
+    "Sample Size",
+    "Elapsed Time (s)"
+  ),
+  digits = 2,
+  caption = "Computational performance of sequential model fitting."
+)
+```
+
+```{r}
+serial_elapsed <- serial_total_time[["elapsed"]]
+
+serial_elapsed
+```
+
+The total elapsed execution time for fitting all six models
+and extracting their fixed effects coefficients is
+`r round(serial_elapsed, 2)` seconds, or approximately
+`r round(serial_elapsed / 60, 2)` minutes.
+
+The computational workload varies substantially across
+country categories. The model for the Other category,
+which has the largest sample size, requires the longest
+execution time. In contrast, the models for Lithuania
+and Nigeria require considerably less time because of
+their smaller sample sizes.
+
+The unequal computational workloads across country
+categories should be taken into consideration when
+designing the parallel computing approach in part (b).
+
+### Discussion of Model Results
+
+The fitted models are checked for optimizer convergence,
+additional convergence messages, singular fits, and
+consistency of sample sizes.
+
+```{r}
+serial_diagnostics <- data.frame(
+  Country = country_names,
+  Observations = vapply(
+    serial_models,
+    stats::nobs,
+    numeric(1)
+  ),
+  Optimizer_Code = vapply(
+    serial_models,
+    function(model) model@optinfo$conv$opt,
+    numeric(1)
+  ),
+  Convergence_Message = vapply(
+    serial_models,
+    function(model) {
+      length(model@optinfo$conv$lme4$messages) > 0
+    },
+    logical(1)
+  ),
+  Singular = vapply(
+    serial_models,
+    lme4::isSingular,
+    logical(1)
+  ),
+  row.names = NULL
+)
+
+knitr::kable(
+  serial_diagnostics,
+  col.names = c(
+    "Country",
+    "Observations",
+    "Optimizer Code",
+    "Conv. Message",
+    "Singular"
+  ),
+  caption = "Model diagnostics for sequential model fitting."
+)
+```
+
+```{r}
+all(
+  serial_diagnostics$Observations ==
+    country_sizes[country_names]
+)
+```
+
+All six country-specific models returned successful
+optimizer convergence codes, with no additional
+convergence messages or singular fits.
+
+The estimated coefficients associated with standardized
+forum posts are positive across all six country categories,
+ranging from approximately 0.1747 to 0.1916.
+Furthermore, all six 95% Wald confidence intervals
+exclude zero.
+
+These results suggest a positive association between
+forum participation and course completion after accounting
+for prior GPA, quiz attempts, and the random intercept
+associated with device type.
+
+For country category $c$, the conditional odds ratio
+associated with a one-standard-deviation increase in
+forum posts is
+
+$$
+\operatorname{OR}_c
+=
+\exp(\hat{\beta}_{2c}).
+$$
+
+The estimated conditional odds ratios range from
+approximately 1.191 to 1.211. Thus, holding the other
+predictors and the random intercept constant, a
+one-standard-deviation increase in forum posts within
+a country category is associated with an approximately
+19.1% to 21.1% increase in the odds of course completion.
+
+The estimated coefficients are relatively similar across
+country categories. However, their estimation precision
+differs substantially. Lithuania and Nigeria have wider
+confidence intervals because of their smaller sample sizes,
+whereas the Other category has the narrowest confidence
+interval and the largest sample size.
+
+Although Nigeria has the largest estimated coefficient,
+the confidence intervals overlap across country categories.
+A formal comparison would be required to determine whether
+the underlying coefficients differ significantly.
+
+Finally, these estimated associations should not be
+interpreted as causal effects.
+
+\
+
+## (b) Parallel Model Fitting
+
+### Designing the Parallel Computing Strategy
+
+The six country-specific models are independent of one
+another and can therefore be fitted concurrently.
+
+A socket-based parallel computing approach is implemented
+using the `parallel` package. The same standardized data,
+model specification, and model fitting function from
+part (a) are used to ensure that the statistical
+estimation procedure remains unchanged.
+
+Because the sample sizes differ substantially across
+country categories, the computational workloads are
+unequal. The country-specific data sets are ordered by
+decreasing sample size so that the larger computational
+tasks are assigned first. Load balancing is used to
+reduce worker idle time when the number of workers is
+smaller than the number of tasks.
+
+Only the data required for each country-specific model
+are transferred to the corresponding worker. The fixed
+effects coefficients and model diagnostics are returned
+instead of the complete fitted model objects to reduce
+communication and memory overhead.
+
+Since there are only six independent models, the number
+of parallel workers is limited to six.
+
+```{r}
+available_cores <- parallel::detectCores(logical = FALSE)
+
+if (is.na(available_cores)) {
+  available_cores <- parallel::detectCores()
+}
+
+if (is.na(available_cores)) {
+  available_cores <- 1L
+}
+
+n_workers <- min(
+  length(country_names),
+  available_cores
+)
+
+available_cores
+
+n_workers
+```
+
+```{r}
+country_order <- names(
+  sort(country_sizes, decreasing = TRUE)
+)
+
+country_order
+
+country_sizes[country_order]
+```
+
+The speedup of parallel computation is defined as
+
+$$
+S=\frac{T_{\mathrm{serial}}}{T_{\mathrm{parallel}}},
+$$
+
+where $T_{\mathrm{serial}}$ and $T_{\mathrm{parallel}}$
+are the total elapsed execution times of the sequential
+and parallel approaches, respectively.
+
+Assuming that all six models can be fitted concurrently
+without changing their individual execution times or
+incurring additional parallel computing overhead, the
+idealized parallel execution time is
+
+$$
+T_{\mathrm{parallel,ideal}}
+=\max_{c=1,\ldots,6}T_c.
+$$
+
+```{r}
+ideal_parallel_time <- max(serial_times)
+
+ideal_speedup <- serial_elapsed / ideal_parallel_time
+
+ideal_parallel_time
+
+ideal_speedup
+```
+
+Under these assumptions, the longest-running model
+determines the idealized parallel execution time.
+The actual speedup may differ because of worker
+initialization, data transfer, memory usage, and
+competition for computational resources.
+
+### Implementing Parallel Model Fitting
+
+Each country-specific model is fitted using the same
+`fit_country_model()` function defined in part (a).
+
+To reduce communication and memory overhead, each worker
+returns only the estimated fixed effects coefficients and
+the relevant model diagnostics rather than the complete
+fitted model object.
+
+```{r}
+#' Fit a country-specific model and extract its results
+#'
+#' @param data A country-specific data frame with standardized predictors.
+#' @param fit_fun A function that fits the mixed effects logistic model.
+#' @return A list containing fixed effects coefficients and model diagnostics.
+fit_country_summary <- function(data, fit_fun) {
+  model <- fit_fun(data)
+
+  return(list(
+    coefficients = lme4::fixef(model),
+    nobs = stats::nobs(model),
+    optimizer_code = model@optinfo$conv$opt,
+    convergence_messages = model@optinfo$conv$lme4$messages,
+    singular = lme4::isSingular(model)
+  ))
+}
+```
+
+The country-specific data sets are distributed using
+`parallel::parLapplyLB()`, which dynamically assigns
+computational tasks to available workers.
+
+The socket-based cluster is stopped when the function
+exits, including when an error occurs during model fitting.
+
+```{r}
+#' Fit country-specific models using parallel computation
+#'
+#' @param data_list A named list of country-specific data frames.
+#' @param n_workers The number of parallel workers.
+#' @param fit_fun A function that fits the mixed effects logistic model.
+#' @return A named list of estimated coefficients and model diagnostics.
+run_parallel_models <- function(data_list, n_workers, fit_fun) {
+  cl <- parallel::makeCluster(
+    n_workers,
+    type = "PSOCK"
+  )
+
+  on.exit(parallel::stopCluster(cl), add = TRUE)
+
+  results <- parallel::parLapplyLB(
+    cl,
+    data_list,
+    fit_country_summary,
+    fit_fun = fit_fun,
+    chunk.size = 1L
+  )
+
+  names(results) <- names(data_list)
+
+  return(results)
+}
+```
+
+The total elapsed execution time is measured using
+`system.time()`. The measurement includes cluster creation,
+data transfer, parallel model fitting, extraction and
+collection of fixed effects coefficients, and cluster
+termination.
+
+As in part (a), the execution time is measured using
+the previously standardized country-specific data.
+Data generation, preprocessing, and visualization are
+excluded from the timing comparison.
+
+The results are subsequently arranged in the original
+country order to facilitate comparison with the sequential
+results from part (a).
+
+```{r}
+parallel_total_time <- system.time({
+  parallel_results <- run_parallel_models(
+    country_data_std[country_order],
+    n_workers,
+    fit_country_model
+  )
+
+  parallel_results <- parallel_results[country_names]
+
+  parallel_coefficients <- t(vapply(
+    parallel_results,
+    function(result) result$coefficients,
+    numeric(4)
+  ))
+})
+```
+
+```{r}
+parallel_total_time
+
+parallel_coefficients
+```
+
+### Comparing Sequential and Parallel Results
+
+To verify that parallel computation does not alter the
+statistical estimation results, the estimated fixed effects
+coefficients obtained from the parallel approach are compared
+with those obtained from the sequential approach in part (a).
+
+The comparison includes all four fixed effects coefficients
+for each of the six country categories, resulting in a total
+of 24 coefficient comparisons.
+
+```{r}
+all.equal(
+  serial_coefficients,
+  parallel_coefficients,
+  tolerance = 1e-8
+)
+```
+
+In addition to checking numerical equality, the absolute
+difference between the sequential and parallel estimates
+is calculated for each coefficient.
+
+For country category $c$ and fixed effects coefficient $j$,
+the absolute difference is defined as
+
+$$
+D_{cj}
+=
+\left|
+\hat{\beta}_{jc}^{\mathrm{serial}}
+-
+\hat{\beta}_{jc}^{\mathrm{parallel}}
+\right|.
+$$
+
+The maximum absolute difference across all estimated
+fixed effects coefficients is given by
+
+$$
+D_{\max}
+=
+\max_{\substack{c=1,\ldots,6\\j=0,\ldots,3}}
+D_{cj}.
+$$
+
+```{r}
+coefficient_differences <- abs(
+  serial_coefficients - parallel_coefficients
+)
+
+coefficient_differences
+
+max_absolute_difference <- max(
+  coefficient_differences
+)
+
+max_absolute_difference
+```
+
+A numerical tolerance of $10^{-8}$ is used to determine
+whether all estimated coefficients agree to a sufficiently
+high degree of numerical precision.
+
+```{r}
+all(coefficient_differences < 1e-8)
+```
+
+The estimated coefficients associated with `forum_posts`
+are compared directly across the two computational
+approaches.
+
+For each country category, the maximum absolute difference
+across all four fixed effects coefficients is also reported.
+
+```{r}
+coefficient_comparison <- data.frame(
+  Country = country_names,
+  Sequential = unname(
+    serial_coefficients[country_names, "forum_posts"]
+  ),
+  Parallel = unname(
+    parallel_coefficients[country_names, "forum_posts"]
+  ),
+  Absolute_Difference = unname(
+    coefficient_differences[country_names, "forum_posts"]
+  ),
+  Max_Absolute_Difference = unname(
+    apply(coefficient_differences, 1, max)[country_names]
+  )
+)
+
+knitr::kable(
+  coefficient_comparison,
+  col.names = c(
+    "Country",
+    "Sequential",
+    "Parallel",
+    "Abs. Diff.",
+    "Max. Abs. Diff."
+  ),
+  digits = 10,
+  caption = "Comparison of sequential and parallel coefficient estimates."
+)
+```
+The sequential and parallel approaches produce identical estimated fixed effects coefficients across all six country categories. The maximum absolute difference across all 24 coefficient estimates is zero, which is below the specified numerical tolerance of $10^{-8}$.
+
+The same model diagnostics are examined for the models
+fitted using parallel computation.
+
+```{r}
+parallel_diagnostics <- data.frame(
+  Country = country_names,
+  Observations = vapply(
+    parallel_results,
+    function(result) result$nobs,
+    numeric(1)
+  ),
+  Optimizer_Code = vapply(
+    parallel_results,
+    function(result) result$optimizer_code,
+    numeric(1)
+  ),
+  Convergence_Message = vapply(
+    parallel_results,
+    function(result) {
+      length(result$convergence_messages) > 0
+    },
+    logical(1)
+  ),
+  Singular = vapply(
+    parallel_results,
+    function(result) result$singular,
+    logical(1)
+  ),
+  row.names = NULL
+)
+
+knitr::kable(
+  parallel_diagnostics,
+  col.names = c(
+    "Country",
+    "Observations",
+    "Optimizer Code",
+    "Conv. Message",
+    "Singular"
+  ),
+  caption = "Model diagnostics for parallel model fitting."
+)
+```
+
+The model diagnostics are compared directly between the
+sequential and parallel approaches.
+
+```{r}
+all.equal(
+  serial_diagnostics,
+  parallel_diagnostics
+)
+```
+
+Furthermore, all six models fitted using parallel computation return successful optimizer convergence codes, with no additional convergence messages or singular fits. The number of observations used in each model also matches that of the corresponding sequential model.
+
+These results confirm that the parallel computing approach reproduces the fixed effects coefficient estimates obtained in part (a) without changing the statistical estimation procedure.
+
+### Comparing Computational Performance
+
+The computational performance of the sequential and
+parallel approaches is compared using their total
+elapsed execution times.
+
+In addition to the speedup defined previously, the
+absolute execution time savings are calculated as
+
+$$
+\Delta T
+=
+T_{\mathrm{serial}}
+-
+T_{\mathrm{parallel}}.
+$$
+
+The percentage reduction in execution time is defined as
+
+$$
+R=
+\left(
+1-
+\frac{T_{\mathrm{parallel}}}{T_{\mathrm{serial}}}
+\right)
+\times 100\%.
+$$
+
+The parallel efficiency is defined as
+
+$$
+E=
+\frac{S}{P}
+\times 100\%,
+$$
+
+where $S$ is the observed speedup and $P$ is the number
+of parallel workers.
+
+```{r}
+parallel_elapsed <- parallel_total_time[["elapsed"]]
+
+actual_speedup <- serial_elapsed / parallel_elapsed
+
+time_saved <- serial_elapsed - parallel_elapsed
+
+time_reduction <- 100 * (
+  1 - parallel_elapsed / serial_elapsed
+)
+
+parallel_efficiency <- 100 * actual_speedup / n_workers
+
+actual_speedup
+
+time_saved
+
+time_reduction
+
+parallel_efficiency
+```
+
+```{r}
+performance_comparison <- data.frame(
+  Metric = c(
+    "Sequential Execution Time (s)",
+    "Parallel Execution Time (s)",
+    "Absolute Time Savings (s)",
+    "Execution Time Reduction (%)",
+    "Actual Speedup",
+    "Parallel Efficiency (%)",
+    "Idealized Parallel Time (s)",
+    "Idealized Speedup"
+  ),
+  Value = c(
+    serial_elapsed,
+    parallel_elapsed,
+    time_saved,
+    time_reduction,
+    actual_speedup,
+    parallel_efficiency,
+    ideal_parallel_time,
+    ideal_speedup
+  )
+)
+
+knitr::kable(
+  performance_comparison,
+  digits = 3,
+  caption = "Computational performance of sequential and parallel model fitting."
+)
+```
+
+The total elapsed execution time decreases from
+`r round(serial_elapsed, 2)` seconds under sequential
+computation to `r round(parallel_elapsed, 2)` seconds
+under parallel computation.
+
+The parallel approach saves approximately
+`r round(time_saved, 2)` seconds, corresponding to
+a `r round(time_reduction, 2)`% reduction in total
+execution time.
+
+The observed speedup is approximately
+`r round(actual_speedup, 2)`, with a parallel
+efficiency of `r round(parallel_efficiency, 2)`%
+using `r n_workers` parallel workers.
+
+These results demonstrate that parallel computation
+substantially reduces the computational time required
+to fit the six country-specific mixed effects logistic
+regression models and extract their fixed effects
+coefficients, while preserving the coefficient
+estimates obtained from the sequential approach.
+
+### Discussion of Speedup and Computational Limitations
+
+Although six parallel workers are used, a sixfold speedup is
+not expected because the computational workloads differ
+substantially across country categories.
+
+The Other category contains the largest number of observations
+and requires the longest sequential model fitting time.
+Consequently, even if the remaining models finish earlier,
+the parallel computation cannot be completed until all models
+have finished.
+
+Under the idealized assumptions described previously, the
+longest-running model determines the parallel execution time.
+
+To evaluate the observed performance relative to this
+idealized benchmark, the percentage of idealized speedup
+achieved is defined as
+
+$$
+A=
+\frac{S_{\mathrm{actual}}}{S_{\mathrm{ideal}}}
+\times 100\%.
+$$
+
+```{r}
+speedup_achievement <- 100 * actual_speedup / ideal_speedup
+
+time_above_ideal <- parallel_elapsed - ideal_parallel_time
+
+speedup_achievement
+
+time_above_ideal
+```
+
+The idealized speedup is approximately
+`r round(ideal_speedup, 3)`, whereas the observed speedup
+is approximately `r round(actual_speedup, 3)`.
+
+The observed speedup therefore achieves approximately
+`r round(speedup_achievement, 2)`% of the idealized
+speedup.
+
+The conventional parallel efficiency is approximately
+`r round(parallel_efficiency, 2)`%.
+
+The unequal computational workloads across country
+categories limit the achievable speedup under the
+idealized assumptions. Additional computational costs
+may also affect the observed parallel efficiency.
+
+Therefore, the observed parallel efficiency should be
+interpreted in the context of both workload imbalance
+and the overhead associated with parallel computation.
+
+Additional computational costs arise from worker initialization,
+data serialization and transfer, result collection, and cluster
+termination. Concurrent model fitting may also introduce
+competition for CPU and memory resources.
+
+The difference between the observed and idealized execution
+times cannot be attributed exclusively to communication
+overhead because individual model execution times may also
+change during concurrent execution.
+
+The parallel implementation reduces unnecessary communication
+by transferring only the data required for each model and
+returning the estimated fixed effects coefficients and model
+diagnostics rather than the complete fitted model objects.
+
+However, the observed computational performance is specific
+to the hardware, software environment, and workload considered
+in this analysis. Furthermore, the reported execution times
+are based on a single benchmark run. Repeated benchmarking
+with different numbers of workers would be required to
+assess performance variability and determine whether further
+improvements are possible.
+
+Overall, the parallel computing approach substantially
+reduces the total execution time while preserving the
+statistical estimation procedure. The maximum absolute
+difference across all 24 estimated fixed effects coefficients
+is `r sprintf("%.6e", max_absolute_difference)`.
+
+The coefficient comparisons and model diagnostics provide
+a direct assessment of the consistency between the
+sequential and parallel approaches.
 
 
 
